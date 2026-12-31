@@ -1,0 +1,6 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# tailscale stub: `status --json` prints the fixture named by $STUB_TS ("fail" fails).
+[ "${STUB_TS:-fail}" = fail ] && exit 1
+cat "$STUB_FIXTURES/$STUB_TS"

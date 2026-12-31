@@ -1,0 +1,248 @@
+<!doctype html>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 Joe Fernandez
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Exit node</title>
+<style>
+/* Colour tokens, light and dark. */
+:root{
+  --ink:#2a2e35; --ink-soft:#6b7280; --bg:#fdfdfc; --card:#ffffff;
+  --line:#e3e5e8; --line-strong:#c9ced6; --accent:#2f6d99;
+  --go:#2f7d4f; --go-bg:#eaf4ee; --marginal:#94650d; --marginal-bg:#fbf2e2;
+  --nogo:#b3352c; --nogo-bg:#fbebe9;
+  --shadow:0 1px 2px rgba(42,46,53,.05),0 8px 24px rgba(42,46,53,.06);
+}
+@media (prefers-color-scheme:dark){:root{
+  --ink:#e7e9ec; --ink-soft:#98a1ad; --bg:#14171b; --card:#1b1f25;
+  --line:#2b3138; --line-strong:#3a424c; --accent:#7ab6dd;
+  --go:#6cc48c; --go-bg:#16241c; --marginal:#e0aa4a; --marginal-bg:#2a2214;
+  --nogo:#ef8279; --nogo-bg:#2a1917;
+  --shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35);
+}}
+*{box-sizing:border-box}
+html{background:var(--bg)}
+body{margin:0;padding:18px 16px 28px;max-width:520px;margin-inline:auto;color:var(--ink);
+  font:300 16px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+h1{font-size:26px;line-height:1.2;font-weight:700;letter-spacing:.01em;margin:4px 0 16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:14px}
+#choices{display:grid;gap:10px;margin:0 0 14px}
+button{font:inherit;font-weight:600;letter-spacing:.02em;text-align:left;width:100%;min-height:64px;
+  padding:10px 14px;border-radius:8px;border:2px solid var(--line-strong);background:var(--card);
+  color:var(--ink);display:flex;justify-content:space-between;align-items:center;gap:10px;cursor:pointer}
+button small{display:block;font-weight:300;color:var(--ink-soft);font-size:13px;
+  font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+button .tag{font-size:12px;font-weight:700;border-radius:999px;padding:2px 10px;
+  background:var(--go-bg);color:var(--go);border:1px solid var(--go);white-space:nowrap}
+button[aria-pressed="true"]{border-color:var(--go);background:var(--go-bg)}
+button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-top:1px solid var(--line)}
+.row:first-child{border-top:0}
+.k{color:var(--ink-soft);font-size:14px}
+.v{font-weight:600;text-align:right;overflow-wrap:anywhere}
+.v.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-weight:400}
+.ok{color:var(--go)} .warn{color:var(--marginal)} .bad{color:var(--nogo)}
+#note{margin:12px 0 0;padding:8px 12px;border-left:3px solid var(--line-strong);border-radius:0 8px 8px 0;
+  background:var(--card);color:var(--ink-soft);font-size:14px}
+#note[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>Exit node</h1>
+<div id="choices" role="group" aria-label="Exit node"></div>
+<div class="card">
+  <div class="row"><span class="k">Status</span><span class="v" id="status">loading</span></div>
+  <div class="row"><span class="k">Leaving by</span><span class="v mono" id="leaving">checking</span></div>
+</div>
+<p id="note" hidden></p>
+<script>
+(function(){
+"use strict";
+/* Framed by another page, a click on it can be borrowed: do nothing at all. */
+if(window.top!==window.self){
+  var st=document.getElementById("status");
+  st.textContent="refused: open this page directly, not inside another page";st.className="v bad";
+  document.getElementById("leaving").textContent="not checked";
+  return;
+}
+var API="cgi-bin/exitsel", state=null, switching=false, elapsed=0, failure="";
+var armed=false, armTimer=0, asked=0, looked=0, switches=0;
+var $=function(id){return document.getElementById(id)};
+
+function req(method,body,ms){
+  var c=new AbortController(), t=setTimeout(function(){c.abort()},ms||8000);
+  var o={method:method,cache:"no-store",signal:c.signal,headers:{}};
+  if(method==="POST"){o.headers["Content-Type"]="application/x-exitsel";o.body=body}
+  /* the limit covers the body too: a stalled one is a failed request */
+  return fetch(API,o).then(function(r){return r.json().then(function(j){j.__ok=r.ok;return j})})
+    .then(function(j){clearTimeout(t);return j},function(e){clearTimeout(t);throw e});
+}
+
+function setStatus(text,cls){var s=$("status");s.textContent=text;s.className="v "+(cls||"")}
+
+/* Another site can send a tab here between the two clicks of a double-click, so
+   a button takes no click until the page has been in front of the user for 1 s. */
+function rearm(){
+  armed=false; clearTimeout(armTimer);
+  armTimer=setTimeout(function(){armed=true;gate()},1000);
+  gate();
+}
+
+/* the one place that enables or disables a button */
+function gate(){
+  var off=switching||!armed||!state||!state.enabled||state.run_exit_node;
+  Array.prototype.forEach.call($("choices").children,function(b){b.disabled=off});
+}
+
+function render(){
+  var box=$("choices"); box.textContent="";
+  if(!state){return}
+  state.choices.forEach(function(c){
+    var b=document.createElement("button"), on=state.configured===c.id;
+    b.type="button"; b.setAttribute("aria-pressed",on?"true":"false"); b.dataset.id=c.id;
+    var l=document.createElement("span"), n=document.createElement("span");
+    n.textContent=c.label; l.appendChild(n);
+    var s=document.createElement("small"); s.textContent=c.ip||"no exit node"; l.appendChild(s);
+    b.appendChild(l);
+    if(on){var g=document.createElement("span");g.className="tag";g.textContent="selected";b.appendChild(g)}
+    b.addEventListener("click",function(){if(armed)choose(c.id)});
+    box.appendChild(b);
+  });
+  rearm();
+  var note=$("note"), msg="";
+  if(state.configured==="other") msg=state.configured_ip?"Set outside this page to "+state.configured_ip+". No button is selected.":"No exit node is set. No button matches.";
+  else if(noExit()) msg="Off: traffic and DNS lookups leave by the uplink.";
+  if(!state.enabled) msg="Tailscale is switched off in the router's panel.";
+  else if(state.run_exit_node) msg="This router is running as an exit node, so it cannot use one.";
+  var bad=state.conf_errors||[], conf="";
+  if(bad.indexOf(0)>=0) conf="exitsel.conf cannot be read";
+  else if(bad.length===1) conf="exitsel.conf: line "+bad[0]+" is not valid";
+  else if(bad.length) conf="exitsel.conf: lines "+bad.join(", ")+" are not valid";
+  msg=[msg,conf].filter(Boolean).join(" ");
+  note.textContent=msg; note.hidden=!msg;
+  if(!switching) showStatus();
+}
+
+/* "off" is the choice with an empty ip, whatever its id */
+function noExit(){
+  var c=state.choices.filter(function(x){return x.id===state.configured})[0];
+  return c?!c.ip:!state.configured_ip;
+}
+
+function showStatus(){
+  if(failure){setStatus(failure,"bad");return}
+  if(!state)return;
+  /* an older CGI sends no status_error */
+  if(state.enabled&&state.status_error===true){setStatus("status could not be read","warn");return}
+  if(!state.enabled||state.backend!=="Running"){setStatus("Tailscale not running","bad");return}
+  if(noExit()){setStatus(state.active_ip?"switching":"no exit node",state.active_ip?"warn":"");return}
+  if(state.configured==="other"){
+    var up=state.active_online&&state.active_ip===state.configured_ip;
+    setStatus(up?"node online":"node offline",up?"ok":"bad");return;
+  }
+  if(state.active_ip!==state.configured_ip){setStatus("switching","warn");return}
+  setStatus(state.active_online?"node online":"node offline",state.active_online?"ok":"bad");
+}
+
+function address(){
+  var el=$("leaving"), n=++looked; el.textContent="checking";
+  function show(text){clearTimeout(t);if(n===looked)el.textContent=text}
+  var c=new AbortController(), t=setTimeout(function(){c.abort()},5000);
+  fetch("https://api.ipify.org?format=json",{cache:"no-store",signal:c.signal})
+    .then(function(r){return r.json()})
+    .then(function(j){show(j&&typeof j.ip==="string"&&j.ip?j.ip:"could not check")},
+          function(){show("could not check")});
+}
+
+/* an error answer to a GET is not state */
+function refused(j){return !j.__ok||j.ok===false}
+
+/* An answer asked for before a newer read, or before a switch, is dropped,
+   a failed one included. */
+function load(){
+  var n=++asked;
+  return req("GET").then(function(j){
+    if(n!==asked)return j;
+    if(refused(j)){
+      if(!failure) setStatus("refused: "+j.error+(j.error==="bad Host"?"; open this page by the router's IP address":""),"bad");
+      return j;
+    }
+    state=j;render();return j;
+  },function(e){
+    if(n===asked)throw e;
+  });
+}
+
+function unanswered(){if(!failure)setStatus("router not answering","bad")}
+
+/* The page is back in view: another device may have switched meanwhile. */
+function refresh(){
+  if(switching)return;
+  if(!failure)setStatus("checking","");
+  load().catch(unanswered);
+  address();
+}
+
+function sleep(ms){return new Promise(function(r){setTimeout(r,ms)})}
+
+function choose(id){
+  if(switching)return;
+  failure=""; switching=true; switches++; elapsed=0; asked++; looked++; render(); setStatus("switching 0 s","warn"); $("leaving").textContent="switching";
+  req("POST","choice="+encodeURIComponent(id),15000).then(function(j){
+    if(!j.ok)throw new Error(j.error||"refused");
+    return poll(id);
+  },function(){
+    /* no HTTP answer (dropped connection, timeout): the router may be reloading
+       the network after applying the switch, so poll as usual */
+    return poll(id);
+  }).catch(function(e){
+    return failed("failed: "+e.message);
+  });
+}
+
+/* The text stays until the next switch or page load. Render before the reload:
+   the buttons must be usable even if the router does not answer it. */
+function failed(text){
+  failure=text; switching=false; render();
+  var n=switches;
+  /* a switch pressed during the reload keeps "Leaving by" */
+  return load().catch(function(){}).then(function(){if(n===switches)address()});
+}
+
+function poll(id){
+  var start=Date.now(), want=state.choices.filter(function(c){return c.id===id})[0];
+  function step(){
+    elapsed=Math.round((Date.now()-start)/1000);
+    setStatus("switching "+elapsed+" s","warn");
+    if(elapsed>=90)return failed("timed out after 90 s");
+    return sleep(2000).then(function(){return req("GET",null,4000)}).then(function(j){
+      if(refused(j))return step();
+      state=j;
+      /* by address: two lines may share one, and the router names the first */
+      /* a state that cannot be read will not confirm the switch: stop waiting and say so */
+      var done=j.configured_ip===want.ip&&(j.status_error===true||(j.backend==="Running"&&j.active_ip===want.ip));
+      if(done){switching=false;render();address();return}
+      return step();
+    },function(){return step()});
+  }
+  return step();
+}
+
+window.addEventListener("focus",rearm);
+window.addEventListener("pageshow",function(e){rearm();if(e.persisted)refresh()});
+document.addEventListener("visibilitychange",function(){
+  if(document.visibilityState==="visible"){rearm();refresh()}
+});
+
+load().catch(unanswered);
+address();
+})();
+</script>
+</body>
+</html>

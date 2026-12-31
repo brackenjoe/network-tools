@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# uci stub: key=value lines in $STUB_UCI_DB; every call is appended to $STUB_CALLS.
+echo "uci $*" >> "$STUB_CALLS"
+[ "${1:-}" = "-q" ] && shift
+# writes: note it if the lock fd came along; STUB_UCI_FAIL=set|commit fails that
+# one, STUB_UCI_DIE kills the caller at commit, STUB_UCI_SLOW=FILE makes commit
+# create FILE and take 1 s
+if [ "${1:-}" != get ]; then
+    for f in /proc/$$/fd/*; do
+        [ "$(readlink "$f")" = "$EXITSEL_LOCK" ] && echo "uci $1" >> "$STUB_LEAKS"
+    done
+    [ "${STUB_UCI_FAIL:-}" = "${1:-}" ] && exit 1
+fi
+case "${1:-}" in
+  get) v=$(grep "^$2=" "$STUB_UCI_DB" | tail -n 1) || exit 1
+       printf '%s\n' "${v#*=}" ;;
+  set) k="${2%%=*}"; v="${2#*=}"
+       grep -v "^$k=" "$STUB_UCI_DB" > "$STUB_UCI_DB.tmp" || true
+       printf '%s=%s\n' "$k" "$v" >> "$STUB_UCI_DB.tmp"; mv "$STUB_UCI_DB.tmp" "$STUB_UCI_DB" ;;
+  commit) [ -n "${STUB_UCI_DIE:-}" ] && kill -9 "$PPID"
+          if [ -n "${STUB_UCI_SLOW:-}" ]; then : > "$STUB_UCI_SLOW"; sleep 1; fi ;;
+  revert) : ;;
+  *) exit 1 ;;
+esac

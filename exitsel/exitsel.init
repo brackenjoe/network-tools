@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# exitsel: the exit-node selector page, served by uhttpd on the LAN address only.
+# shellcheck disable=SC2034  # read by rc.common
+START=95
+USE_PROCD=1
+
+start_service() {
+    lanip=$(uci -q get network.lan.ipaddr)
+    lanip="${lanip%%/*}"
+    if [ -z "$lanip" ]; then
+        logger -t exitsel "network.lan.ipaddr is empty, not starting"
+        return 0
+    fi
+    procd_open_instance
+    procd_set_param command /usr/sbin/uhttpd -f -p "$lanip:8480" -h /usr/share/exitsel/www -x /cgi-bin
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}

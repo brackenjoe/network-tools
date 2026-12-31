@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+for f in /proc/$$/fd/*; do
+    [ "$(readlink "$f")" = "$EXITSEL_LOCK" ] && echo "${0##*/}" >> "$STUB_LEAKS"
+done
+echo "restart $*" >> "$STUB_CALLS"

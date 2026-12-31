@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# jsonfilter stub: supports only `-e EXPR`, JSON on stdin, for the three expressions the CGI uses.
+# `-s JSON` exits 2: an argument cannot hold a large status.
+# The real OpenWrt jsonfilter is exercised only by install.sh's self-check on the router.
+import json, sys
+a = sys.argv[1:]
+if "-s" in a: sys.exit(2)
+expr = a[a.index("-e") + 1]
+try:
+    d = json.loads(sys.stdin.buffer.read())
+except ValueError:
+    sys.exit(1)
+try:
+    if expr == "@.BackendState": v = d["BackendState"]
+    elif expr == "@.ExitNodeStatus.TailscaleIPs[0]": v = d["ExitNodeStatus"]["TailscaleIPs"][0]
+    elif expr == "@.ExitNodeStatus.Online": v = d["ExitNodeStatus"]["Online"]
+    else: sys.exit(2)
+except (KeyError, IndexError):
+    sys.exit(1)
+print("true" if v is True else "false" if v is False else v)

@@ -1,0 +1,262 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# exitsel CGI: read and switch the Tailscale exit node the way GL.iNet's
+# panel does (uci exit_node_ip, commit, ts_killswitch, gl_tailscale restart).
+# POSIX sh for BusyBox ash. No eval; every variable quoted.
+
+CONF="${EXITSEL_CONF:-/etc/exitsel.conf}"
+LOCK="${EXITSEL_LOCK:-/var/lock/exitsel.lock}"
+KILLSWITCH="${EXITSEL_KILLSWITCH:-/usr/bin/ts_killswitch}"
+RESTART="${EXITSEL_RESTART:-/usr/bin/gl_tailscale restart}"
+SYNC="${EXITSEL_SYNC:-sync}" # tests only, as LOGGER
+LOGGER="${EXITSEL_LOGGER:-logger}" # tests only: busybox sh runs its own logger applet before PATH
+LOCK_MAX="${EXITSEL_LOCK_MAX:-90}" # seconds a switch may keep the lock
+
+# reply STATUS_LINE BODY  (status line "" means 200)
+reply() {
+    if [ -n "$1" ]; then printf 'Status: %s\r\n' "$1"; fi
+    printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$2"
+    exit 0
+}
+
+fail() { # CODE TEXT MESSAGE
+    reply "$1 $2" "{\"ok\":false,\"error\":\"$3\"}"
+}
+
+# JSON-escape a string from the conf (backslash and double quote).
+jesc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+
+uget() { uci -q get "$1" 2>/dev/null || true; }
+
+CR=$(printf '\r')
+TAB=$(printf '\t')
+NL='
+'
+
+# trim STRING: sets t to it without leading and trailing blanks.
+trim() {
+    t="$1"
+    while :; do case "$t" in " "*|"$TAB"*) t="${t#?}" ;; *) break ;; esac; done
+    while :; do case "$t" in *" "|*"$TAB") t="${t%?}" ;; *) break ;; esac; done
+}
+
+# Is the string valid UTF-8? Each byte is turned into a letter for its class,
+# then the letters are matched; tr and grep only, both in BusyBox.
+utf8_ok() {
+    # plain ASCII, the usual case, needs no look
+    [ "$(printf '%s' "$1" | tr -d '\200-\377')" = "$1" ] && return 0
+    printf '%s\n' "$1" | tr '\001-\177' 'a' | tr '\200-\217' 'p' | tr '\220-\237' 'q' | tr '\240-\277' 'r' |
+        tr '\302-\337' 'b' | tr '\340' 'e' | tr '\341-\354' 'f' | tr '\355' 'g' | tr '\356-\357' 'f' |
+        tr '\360' 'h' | tr '\361-\363' 'i' | tr '\364' 'j' | tr '\300-\301' 'x' | tr '\365-\377' 'x' |
+        LC_ALL=C grep -qE '^(a|b[pqr]|er[pqr]|f[pqr]{2}|g[pq][pqr]|h[qr][pqr]{2}|i[pqr]{3}|jp[pqr]{2})*$'
+}
+
+# 1 to 40 characters of UTF-8, no control characters.
+label_ok() {
+    [ -n "$1" ] || return 1
+    [ "$(printf '%s' "$1" | tr -d '\001-\037\177')" = "$1" ] || return 1
+    utf8_ok "$1" || return 1
+    # characters, not bytes: UTF-8 continuation bytes are not counted
+    [ "$(printf '%s' "$1" | tr -d '\200-\277' | wc -c)" -le 40 ]
+}
+
+# Empty, or four decimal octets 0-255 without leading zeros.
+ip_ok() {
+    [ -n "$1" ] || return 0
+    case "$1" in *.*.*.*.*) return 1 ;; *.*.*.*) ;; *) return 1 ;; esac
+    rest="$1."
+    while [ -n "$rest" ]; do
+        o="${rest%%.*}"; rest="${rest#*.}"
+        case "$o" in [0-9]|[1-9][0-9]|[1-9][0-9][0-9]) [ "$o" -le 255 ] || return 1 ;; *) return 1 ;; esac
+    done
+}
+
+# Read the conf, for GET and POST alike. Sets LINES to the valid lines as
+# "id|label|ip" with the fields trimmed, and ERRORS to the file line numbers of
+# the invalid ones, comma separated; "0" means the file cannot be read.
+read_conf() {
+    LINES=""; ERRORS=""; seen=" "; n=0
+    if [ ! -f "$CONF" ] || [ ! -r "$CONF" ]; then ERRORS=0; return 0; fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        trim "${line%"$CR"}"; line="$t"
+        case "$line" in ''|'#'*) continue ;; esac
+        good=0
+        case "$line" in
+            *'|'*'|'*'|'*) ;;
+            *'|'*'|'*)
+                trim "${line%%|*}"; f_id="$t"
+                rest="${line#*|}"
+                trim "${rest%%|*}"; f_label="$t"
+                trim "${rest#*|}"; f_ip="$t"
+                good=1
+                case "$f_id" in ''|*[!a-z0-9_-]*) good=0 ;; esac
+                [ "${#f_id}" -le 16 ] || good=0
+                [ "$f_id" != other ] || good=0 # GET's word for "no line matches"
+                case "$seen" in *" $f_id "*) good=0 ;; esac
+                label_ok "$f_label" || good=0
+                ip_ok "$f_ip" || good=0
+                ;;
+        esac
+        if [ "$good" = 1 ]; then
+            seen="$seen$f_id "
+            LINES="$LINES$f_id|$f_label|$f_ip$NL"
+        else
+            ERRORS="$ERRORS${ERRORS:+,}$n"
+        fi
+    done < "$CONF"
+}
+
+METHOD="${REQUEST_METHOD:-}"
+
+# 1. DNS rebinding guard, every method, before anything is read: a foreign site
+# whose name was rebound to this router must not switch, nor read the choices.
+want="${SERVER_ADDR:-}:${SERVER_PORT:-}"
+[ "${SERVER_PORT:-}" = "80" ] && want="${SERVER_ADDR:-}"
+if [ -z "${SERVER_ADDR:-}" ] || [ "${HTTP_HOST:-}" != "$want" ]; then
+    fail 403 Forbidden "bad Host"
+fi
+
+if [ "$METHOD" = "GET" ]; then
+    first=1
+    choices=""
+    configured_ip=$(uget tailscale.settings.exit_node_ip)
+    configured=""
+    read_conf
+    while IFS='|' read -r id label ip; do
+        [ -n "$id" ] || continue
+        [ "$first" = 1 ] || choices="$choices,"
+        first=0
+        choices="$choices{\"id\":\"$(jesc "$id")\",\"label\":\"$(jesc "$label")\",\"ip\":\"$(jesc "$ip")\"}"
+        # an empty ip means no exit node, whatever the id
+        if [ -z "$configured" ] && [ "$ip" = "$configured_ip" ]; then
+            configured="$id"
+        fi
+    done <<EOF
+$LINES
+EOF
+    [ -n "$configured" ] || configured="other"
+
+    enabled=false; [ "$(uget tailscale.settings.enabled)" = "1" ] && enabled=true
+    run_exit=false; [ "$(uget tailscale.settings.run_exit_node)" = "1" ] && run_exit=true
+
+    # the status goes to jsonfilter on stdin: as an argument, Linux refuses it
+    # from 131072 bytes, which a large tailnet reaches
+    backend=""; active_ip=""; active_online=false; status_error=false
+    if st=$(timeout 3 tailscale status --json 2>/dev/null) && [ -n "$st" ]; then
+        backend=$(printf '%s' "$st" | jsonfilter -e '@.BackendState' 2>/dev/null || true)
+        active_ip=$(printf '%s' "$st" | jsonfilter -e '@.ExitNodeStatus.TailscaleIPs[0]' 2>/dev/null || true)
+        active_ip="${active_ip%%/*}"
+        on=$(printf '%s' "$st" | jsonfilter -e '@.ExitNodeStatus.Online' 2>/dev/null || true)
+        [ "$on" = "true" ] && active_online=true
+        [ -n "$backend" ] || status_error=true
+    fi
+    case "$backend$active_ip" in *[!A-Za-z0-9.:]*) backend=""; active_ip=""; status_error=true ;; esac
+
+    reply "" "{\"choices\":[$choices],\"configured\":\"$configured\",\"configured_ip\":\"$(jesc "$configured_ip")\",\"enabled\":$enabled,\"run_exit_node\":$run_exit,\"backend\":\"$backend\",\"active_ip\":\"$active_ip\",\"active_online\":$active_online,\"conf_errors\":[$ERRORS],\"status_error\":$status_error}"
+fi
+
+if [ "$METHOD" != "POST" ]; then
+    printf 'Allow: GET, POST\r\n'
+    fail 405 "Method Not Allowed" "method not allowed"
+fi
+
+# 2. cross-site guard: a content type that is not CORS-safelisted, so a cross-site
+# page needs a preflight, and OPTIONS is never answered. (uhttpd passes custom
+# request headers to CGI only if listed, but CONTENT_TYPE always arrives.)
+ctype="${CONTENT_TYPE:-}"
+case "$ctype" in
+    "application/x-exitsel") ;;
+    "application/x-exitsel; charset="*|"application/x-exitsel;charset="*)
+        cs="${ctype#*charset=}"
+        case "$cs" in ''|*[!A-Za-z0-9_.:-]*) fail 403 Forbidden "bad content type" ;; esac ;;
+    *) fail 403 Forbidden "bad content type" ;;
+esac
+
+# 3. Origin, when sent, must be this page's own origin
+if [ -n "${HTTP_ORIGIN:-}" ] && [ "$HTTP_ORIGIN" != "http://$HTTP_HOST" ]; then
+    fail 403 Forbidden "bad Origin"
+fi
+
+# 4. body
+len="${CONTENT_LENGTH:-0}"
+case "$len" in ''|*[!0-9]*) fail 400 "Bad Request" "bad length" ;; esac
+# shellcheck disable=SC2015
+[ "${#len}" -le 3 ] && [ "$len" -le 64 ] || fail 400 "Bad Request" "body too large"
+body=$(head -c "$len")
+case "$body" in choice=*) id="${body#choice=}" ;; *) fail 400 "Bad Request" "bad body" ;; esac
+case "$id" in
+    ''|*[!a-z0-9_-]*) fail 400 "Bad Request" "bad choice" ;;
+esac
+[ "${#id}" -le 16 ] || fail 400 "Bad Request" "bad choice"
+found=0; ip=""
+read_conf
+while IFS='|' read -r cid _label cip; do
+    if [ "$cid" = "$id" ]; then found=1; ip="$cip"; break; fi
+done <<EOF
+$LINES
+EOF
+[ "$found" = 1 ] || fail 400 "Bad Request" "unknown choice"
+
+# 5. preconditions
+[ "$(uget tailscale.settings.enabled)" = "1" ] || fail 409 Conflict "Tailscale is not enabled"
+[ "$(uget tailscale.settings.run_exit_node)" != "1" ] || fail 409 Conflict "router is running as an exit node"
+for script in "$KILLSWITCH" "${RESTART%% *}"; do
+    [ -f "$script" ] && [ -x "$script" ] || fail 500 "Internal Server Error" "GL.iNet's Tailscale scripts are missing"
+done
+
+# without them a switch would answer "already running", or go on unbounded
+command -v timeout >/dev/null 2>&1 && command -v flock >/dev/null 2>&1 ||
+    fail 500 "Internal Server Error" "timeout or flock is missing"
+
+# 6. lock (fd 9, non-blocking)
+# tried in a subshell first: a failed exec redirection ends ash with no answer
+(: 9>"$LOCK") 2>/dev/null || fail 500 "Internal Server Error" "cannot open lock"
+exec 9>"$LOCK" || fail 500 "Internal Server Error" "cannot open lock"
+flock -n 9 || fail 409 Conflict "a switch is already running"
+
+# 7. switch, in one child that survives this script: when the browser goes away
+# uhttpd SIGKILLs the CGI's own pid only. The child holds the lock (fd 9) and
+# says one word down the pipe once the value is committed; closing the pipe lets
+# this script answer. SIGPIPE is ignored up to there, so a word nobody reads does
+# not end the switch. Everything the child starts gets fd 9 closed.
+# shellcheck disable=SC2086
+res=$( (
+    trap '' PIPE
+    uci set "tailscale.settings.exit_node_ip=$ip" >/dev/null 9>&- || { echo set; exit; }
+    if ! uci commit tailscale >/dev/null 9>&-; then
+        uci -q revert tailscale.settings.exit_node_ip >/dev/null 9>&- # not left staged
+        echo commit
+        exit
+    fi
+    echo ok
+    trap - PIPE
+    exec >/dev/null
+    # The worker switches, without fd 9; this child only holds the lock, until
+    # the worker ends or LOCK_MAX seconds pass. Nothing kills the worker: the
+    # restart must never be cut off, and coreutils timeout signals a whole group.
+    (
+        timeout 30 $KILLSWITCH || "$LOGGER" -t exitsel "kill switch script failed (exit $?)"
+        "$SYNC" # GL's set_config syncs here
+        "$LOGGER" -t exitsel "set $id ($ip) from ${REMOTE_ADDR:-unknown}"
+        $RESTART || "$LOGGER" -t exitsel "restart script failed (exit $?)"
+    ) 9>&- &
+    w=$!
+    n=0
+    while [ "$n" -lt "$LOCK_MAX" ] && kill -0 "$w" 2>/dev/null; do
+        # waited for by name, so that the shell has surely reaped a finished
+        # worker, however sleep is run: an unreaped one would answer kill -0
+        sleep 1 9>&- &
+        wait "$!"
+        n=$((n + 1))
+    done
+) </dev/null 2>/dev/null & )
+
+# 8. answer
+case "$res" in
+    ok) reply "" "{\"ok\":true,\"configured\":\"$id\"}" ;;
+    set) fail 500 "Internal Server Error" "uci set failed" ;;
+    commit) fail 500 "Internal Server Error" "uci commit failed" ;;
+    *) fail 500 "Internal Server Error" "switch not started" ;;
+esac
