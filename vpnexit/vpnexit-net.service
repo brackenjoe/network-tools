@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+[Unit]
+Description=Network namespace for the VPN exit node
+# a host firewall that flushes on load must be done before our table goes in
+After=nftables.service network-online.target
+Wants=network-online.target
+# A start of this one brings the others back after a failed restart of it.
+Wants=vpnexit-wg.service vpnexit-tailscaled.service
+# A restart or update of the stock nftables flushes everything, our table too.
+PartOf=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vpnexit-net up
+ExecStop=/usr/local/sbin/vpnexit-net down
+
+[Install]
+WantedBy=multi-user.target

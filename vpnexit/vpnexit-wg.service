@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+[Unit]
+Description=WireGuard for the VPN exit node
+Requires=vpnexit-net.service
+After=vpnexit-net.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/vpnexit/wg.conf
+# keep trying: a host name in Endpoint may not resolve yet at boot
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vpnexit-wg up
+ExecStop=/usr/local/sbin/vpnexit-wg down
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

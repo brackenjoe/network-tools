@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+[Unit]
+Description=Tailscale node agent for the VPN exit node
+Documentation=https://tailscale.com/docs/
+Requires=vpnexit-net.service
+After=vpnexit-net.service network-pre.target
+# Not Requires: it stays up if the tunnel failed. Clients then have no internet.
+Wants=vpnexit-wg.service network-pre.target
+After=vpnexit-wg.service
+# The tailscale package restarts tailscaled.service only. This passes that
+# restart on, so an update reaches this daemon too. A stop passes on as well.
+PartOf=tailscaled.service
+
+[Service]
+NetworkNamespacePath=/run/netns/vpnexit
+
+# Its own /etc, so the host's resolv.conf is neither read nor written.
+# vpnexit-net builds the directory.
+RootDirectory=/var/lib/vpnexit/root
+MountAPIVFS=yes
+# it needs /dev/net/tun
+PrivateDevices=no
+# alternatives: /usr/sbin/iptables is a link through it on Debian and Ubuntu
+BindReadOnlyPaths=/usr /etc/ssl -/etc/ca-certificates -/etc/pki -/etc/alternatives
+# the + means inside the root directory. Without --accept-dns=false, tailscaled
+# would otherwise write its own resolv.conf over the VPN's.
+ReadOnlyPaths=+/etc
+
+# These stay on the host and are mounted in.
+StateDirectory=vpnexit/tailscale
+StateDirectoryMode=0700
+RuntimeDirectory=vpnexit
+RuntimeDirectoryMode=0755
+CacheDirectory=vpnexit
+CacheDirectoryMode=0750
+
+# PORT, from vpnexit.conf by way of vpnexit-net
+EnvironmentFile=/var/lib/vpnexit/tailscaled.env
+# --tun is explicit: every rule matches that name, and in userspace mode client
+# traffic would leave as tailscaled's own, past both cut-offs.
+ExecStart=/usr/sbin/tailscaled --statedir=/var/lib/vpnexit/tailscale --state=/var/lib/vpnexit/tailscale/tailscaled.state --socket=/run/vpnexit/tailscaled.sock --tun=tailscale0 --port=${PORT}
+ExecStopPost=/usr/sbin/tailscaled --cleanup --statedir=/var/lib/vpnexit/tailscale --socket=/run/vpnexit/tailscaled.sock --tun=tailscale0
+
+Restart=on-failure
+Type=notify
+
+[Install]
+WantedBy=multi-user.target

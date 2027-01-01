@@ -1,0 +1,126 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# Install a WireGuard config and switch to it. Whoever can run this decides
+# where the clients' traffic goes.
+#   sudo vpnexit-import FILE.conf
+# Nothing in the file runs: PostUp and the like are refused. Prints the server
+# and address, never a key. If the new config does not connect, the old one is
+# put back. Deletes FILE once the new one works. One import at a time.
+set -euo pipefail
+umask 077
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "${VPNEXIT_LIB:-/usr/local/lib/vpnexit/lib.sh}"
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+usage() {
+  echo "usage: sudo vpnexit-import FILE.conf" >&2
+  exit 2
+}
+[ $# = 1 ] || usage
+# FILE is used as typed only in messages. Everything else, the delete at the end
+# too, is ./NAME from inside its directory: whoever controls a directory above
+# it cannot turn the delete onto another file while we wait.
+typed=$1
+dir=$(dirname -- "$typed") || usage
+name=$(basename -- "$typed") || usage
+cd -P -- "$dir" 2>/dev/null || usage
+file=./$name
+[ -f "$file" ] || usage
+# mv and the delete at the end would destroy the config in use
+if [ "$file" -ef "$WGCONF" ]; then
+  die "refused: that is the config in use. To apply an edit of it: sudo systemctl restart vpnexit-wg"
+fi
+if [ -L "$file" ]; then
+  die "refused: $typed is a symlink; name the file itself. To apply an edit of $WGCONF: sudo systemctl restart vpnexit-wg"
+fi
+conf_load "$CONF"
+install -d -m 700 "$ETC"
+exec 9<"$ETC"
+flock -n 9 || die "refused: another vpnexit-import is running"
+# one fixed name: if it is here, an import was cut off before it could finish
+old="$ETC/.wg.conf.before-import"
+if [ -e "$old" ]; then
+  die "refused: an earlier import was interrupted. The config from before it is $old
+  to go back to it:  sudo mv $old $WGCONF && sudo systemctl restart vpnexit-wg
+  to keep the present one:  sudo rm $old"
+fi
+new="" copy="" armed=0 done_=0
+
+restart_and_wait() {
+  systemctl restart vpnexit-wg.service || return 1
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ip netns exec "$NS" wg show wg0 latest-handshakes 2>/dev/null |
+      awk '{ if ($2 > 0) ok = 1 } END { exit !ok }'; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+say() { echo "$*" >&2 || true; }
+
+# Also on an interrupt: an untested config must not stay in place of a good one.
+# Nothing may end this early: not a second signal, not a closed terminal.
+# shellcheck disable=SC2317  # run by the trap
+cleanup() {
+  set +e
+  trap '' HUP INT TERM PIPE
+  if [ "$armed" = 1 ] && [ "$done_" = 0 ] && [ -f "$old" ]; then
+    if mv "$old" "$WGCONF"; then
+      say "the old config is back."
+      if restart_and_wait; then
+        say "It works. The new file was kept."
+      else
+        say "It does not connect either."
+      fi
+    else
+      say "could not put the old config back: it is $old"
+    fi
+  elif [ "$armed" = 0 ]; then
+    rm -f -- "$old"
+  fi
+  rm -f -- ${new:+"$new"} ${copy:+"$copy"}
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# a write to a closed pipe then fails like any other
+trap '' PIPE
+
+new=$(mktemp "$ETC/.import.XXXXXX")
+# one byte more than allowed, so the check sees a file that is too large
+head -c 8193 -- "$file" >"$new"
+wg_check "$new" || die "refused. Nothing changed."
+
+if [ -f "$WGCONF" ]; then
+  # whole or not at all under the fixed name
+  copy=$(mktemp "$ETC/.import.XXXXXX")
+  cp "$WGCONF" "$copy"
+  mv "$copy" "$old"
+  copy=""
+fi
+# before the mv: a signal between the two must still restore
+armed=1
+mv "$new" "$WGCONF"
+new=""
+echo "Address    ${WG_ADDRS[*]}"
+echo "DNS        ${WG_DNS[*]}"
+echo "Endpoint   $WG_ENDPOINT"
+echo "AllowedIPs ${WG_ALLOWED[*]}"
+
+if restart_and_wait; then
+  done_=1
+  rm -f -- "$old"
+  rm -f -- "$file"
+  echo "installed. $typed deleted."
+  exit 0
+fi
+say "the new config did not connect. $typed kept."
+if [ ! -f "$old" ]; then
+  say "There was no old config: the new one stays in place, and clients have no internet until it connects."
+fi
+exit 1

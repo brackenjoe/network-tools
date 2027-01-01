@@ -1,0 +1,111 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# The network namespace vpnexit for the second tailscaled. Run as root.
+#   vpnexit-net up|down        idempotent; up starts by cleaning a leftover
+# The veth carries only that tailscaled's own traffic. Client traffic leaves by
+# wg0 (vpnexit-wg) or hits the unreachable default in table 100.
+set -euo pipefail
+umask 022
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "${VPNEXIT_LIB:-/usr/local/lib/vpnexit/lib.sh}"
+
+nsx() { ip netns exec "$NS" "$@"; }
+
+down() {
+  nft delete table inet vpnexit 2>/dev/null || true
+  ip -n "$NS" link del wg0 2>/dev/null || true
+  ip netns del "$NS" 2>/dev/null || true
+  ip link del "$VETH_HOST" 2>/dev/null || true
+  ip link del "$WG_TMP" 2>/dev/null || true
+}
+
+# The root directory tailscaled runs in: its own /etc, the rest borrowed
+# read-only from the host by the unit. So the host's resolv.conf never matters.
+build_root() {
+  local d
+  mkdir -p "$ROOT"/{usr,etc/ssl,etc/alternatives,proc,sys,dev,run/vpnexit,tmp,var/lib/vpnexit/tailscale,var/cache/vpnexit}
+  for d in bin sbin lib; do ln -sfn "usr/$d" "$ROOT/$d"; done
+  if [ -e /usr/lib64 ]; then ln -sfn usr/lib64 "$ROOT/lib64"; fi
+  ln -sfn ../run "$ROOT/var/run"
+  ln -sfn ../usr/lib/os-release "$ROOT/etc/os-release"
+  printf 'hosts: files dns\n' >"$ROOT/etc/nsswitch.conf"
+  printf '127.0.0.1 localhost\n::1 localhost\n' >"$ROOT/etc/hosts"
+  # vpnexit-wg writes the VPN's. Never the host's, and never an old one: the
+  # routes that keep an old resolver off the host line went with the namespace.
+  write_resolv "$PLACEHOLDER_DNS"
+  # the unit cannot read vpnexit.conf itself
+  printf 'PORT=%s\n' "$PORT" >"$VAR/tailscaled.env"
+}
+
+up() {
+  conf_load "$CONF"
+  # has6: the kernel has IPv6, so clients need both cut-offs for it.
+  # host6: the host forwards it, so the node's own traffic may use it.
+  local has6=0 host6=0 f
+  if [ -e "$PROC_SYS/net/ipv6" ]; then
+    has6=1
+    if host6_ok; then
+      host6=1
+    else
+      echo "IPv6 forwarding is off on the host: the node's own traffic goes by IPv4 only"
+    fi
+  fi
+
+  down
+  # not `up || down`: that would switch set -e off inside up
+  ok=0
+  trap '[ "$ok" = 1 ] || { echo "vpnexit-net up failed, taking the namespace down" >&2; down; }' EXIT
+  build_root
+
+  ip netns add "$NS"
+  # icmp_errors_use_inbound_ifaddr: an IPv4 error is routed before NAT puts the
+  # tunnel address on it. This gives it that address at once, so rule 5301
+  # takes it back through wg0 and a website still learns to send smaller packets.
+  nsx sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 \
+    net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.all.src_valid_mark=1 \
+    net.ipv4.icmp_errors_use_inbound_ifaddr=1
+  if ((has6)); then
+    nsx sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 \
+      net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.forwarding=1
+  fi
+  ip link add "$VETH_HOST" type veth peer name "$VETH_NS" netns "$NS"
+  ip addr add "$HOST4/30" dev "$VETH_HOST"
+  ip -n "$NS" addr add "$NS4/30" dev "$VETH_NS"
+  if ((host6)); then
+    ip -6 addr add "$HOST6/126" dev "$VETH_HOST" nodad
+    ip -n "$NS" -6 addr add "$NS6/126" dev "$VETH_NS" nodad
+  fi
+  ip -n "$NS" link set lo up
+
+  # tailscale0 and wg0 appear later
+  local -a families=(-4)
+  if ((has6)); then families+=(-6); fi
+  for f in "${families[@]}"; do
+    ip -n "$NS" "$f" rule add priority 5000 iif tailscale0 lookup 100
+    ip -n "$NS" "$f" route add unreachable default metric 4096 table 100
+    # An answer from the VPN with no client route in Tailscale's table ends
+    # here, silently: "unreachable" would write an ICMP error.
+    ip -n "$NS" "$f" rule add priority 5300 iif wg0 lookup 101
+    ip -n "$NS" "$f" route add blackhole default table 101
+  done
+  # no route of Tailscale's can take a lookup; vpnexit-wg adds the VPN's
+  ip -n "$NS" -4 rule add priority 5001 to "$PLACEHOLDER_DNS" lookup 100
+  ip -n "$NS" route add unreachable "$PLACEHOLDER_DNS/32" metric 4096 proto "$ROUTE_PROTO"
+
+  nsx nft -D "port=$PORT" -f "$SHARE/ns.nft"
+  nft -D "port=$PORT" -D "ns4=$NS4" -D "ns6=$NS6" -f "$SHARE/host.nft"
+
+  # the way out comes up last, with every cut-off already in place
+  ip link set "$VETH_HOST" up
+  ip -n "$NS" link set "$VETH_NS" up
+  ip -n "$NS" route add default via "$HOST4" dev "$VETH_NS"
+  if ((host6)); then ip -n "$NS" -6 route add default via "$HOST6" dev "$VETH_NS"; fi
+  ok=1
+}
+
+case "${1:-}" in
+  up) up ;;
+  down) down ;;
+  *) echo "usage: $0 up|down" >&2; exit 2 ;;
+esac

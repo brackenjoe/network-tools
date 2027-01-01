@@ -1,0 +1,42 @@
+#!/usr/sbin/nft -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# Loaded inside the netns vpnexit, before the link to the host comes up.
+# Two rules hold here. By the link to the host goes only what this node itself
+# began there, or an answer to what came in there. Client traffic leaves by wg0
+# or not at all.
+# Needs: nft -D port=N
+table inet vpnexitns
+delete table inet vpnexitns
+table inet vpnexitns {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		# conntrack mark 0x01000000: a flow of the host link. Tailscale's own
+		# marks are in 0x00ff0000.
+		iifname "vpnexit-ns" ct state new ct mark set ct mark | 0x01000000
+		ct state established,related accept
+		ct state invalid drop
+		iifname "lo" accept
+		iifname != "wg0" meta l4proto { icmp, ipv6-icmp } accept
+		iifname "vpnexit-ns" udp dport $port accept comment "Tailscale direct"
+		iifname "tailscale0" accept comment "the tailnet policy decides"
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		iifname "tailscale0" oifname != "wg0" drop comment "kill switch"
+		iifname "wg0" oifname != "tailscale0" drop
+		ct state established,related accept
+		iifname "tailscale0" oifname "wg0" accept
+	}
+	# An error, an echo reply or a reset that the kernel writes about tunnel or
+	# client traffic is never new and its flow is not marked, so the last rule
+	# takes it, whatever its type.
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oifname "vpnexit-ns" meta l4proto { tcp, udp } th dport 53 drop comment "client DNS never uses the host line"
+		oifname "vpnexit-ns" icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld-listener-done, mld2-listener-report } accept comment "the link needs these"
+		oifname "vpnexit-ns" ct state new ct mark set ct mark | 0x01000000 accept comment "begun here"
+		oifname "vpnexit-ns" ct mark & 0x01000000 != 0 accept comment "a flow of the host link"
+		oifname "vpnexit-ns" counter drop comment "nothing else by the host link"
+	}
+}

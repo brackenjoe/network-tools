@@ -1,0 +1,20 @@
+#!/usr/sbin/nft -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# The only thing vpnexit adds to the host's firewall: the node's Tailscale port
+# is forwarded in, and its own traffic leaves as the host's address. It drops
+# nothing. Names are matched by iifname/oifname, so a changed uplink needs
+# nothing. Needs: nft -D port=N -D ns4=A -D ns6=A
+table inet vpnexit
+delete table inet vpnexit
+table inet vpnexit {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		meta nfproto ipv4 iifname != "vpnexit-host" fib daddr type local udp dport $port dnat ip to $ns4
+		meta nfproto ipv6 iifname != "vpnexit-host" fib daddr type local udp dport $port dnat ip6 to $ns6
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		iifname "vpnexit-host" oifname != "vpnexit-host" masquerade
+	}
+}

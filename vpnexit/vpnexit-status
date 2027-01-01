@@ -1,0 +1,180 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Joe Fernandez
+# One-screen state of the VPN exit node. No secrets are printed. Run as root.
+# Exit 0 only when the tunnel is up, both cut-off layers are in place, the
+# node's resolver is the VPN's, no option of the node sends traffic past the
+# cut-offs, and it is running as an approved exit node.
+#   vpnexit-status [--public]   --public also asks api.ipify.org, through wg0,
+# for the address the clients are seen from. Without it no third party is asked.
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=lib.sh
+. "${VPNEXIT_LIB:-/usr/local/lib/vpnexit/lib.sh}"
+
+public=0
+case "${1:-}" in
+  "") ;;
+  --public) public=1 ;;
+  *) echo "usage: $0 [--public]" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 2; }
+conf_load "$CONF"
+bad=0
+fail() {
+  echo "$*"
+  bad=1
+}
+nsx() { ip netns exec "$NS" "$@"; }
+# has PATTERN COMMAND...: does the output of COMMAND hold a matching line?
+has() {
+  local pat=$1 out
+  shift
+  out=$("$@" 2>/dev/null) || return 1
+  grep -qE -- "$pat" <<<"$out"
+}
+
+state=""
+# a name from the control server, for a root terminal
+plain() { tr -d '[:cntrl:]'; }
+if j=$(tailscale --socket="$SOCK" status --json 2>/dev/null); then
+  state=$(jq -r '.BackendState' <<<"$j")
+  echo "node       $(plain <<<"$state")  $(jq -r '.Self.HostName // "-"' <<<"$j" | plain)  $(jq -r '[.TailscaleIPs[]? | select(contains("."))][0] // "-"' <<<"$j" | plain)"
+fi
+[ "$state" = Running ] || fail "node       NOT RUNNING${state:+ ($state)}"
+# true only when offered and approved
+if [ "$state" = Running ] && [ "$(jq -r '.Self.ExitNodeOption' <<<"$j")" != true ]; then
+  fail "exit node  not approved as an exit node yet (offer it with: up --advertise-exit-node, then approve it in the admin console)"
+fi
+
+# Options under which tailscaled connects out by itself, past both cut-offs.
+# Unreadable is a failure: they could be on.
+ts() { tailscale --socket="$SOCK" "$@" 2>/dev/null; }
+if prefs=$(ts debug prefs) && on=$(prefs_bypass <<<"$prefs" 2>/dev/null) &&
+  serve=$(ts serve status --json) && served=$(serve_bypass <<<"$serve" 2>/dev/null); then
+  while IFS='|' read -r what cmd; do
+    [ -z "$what" ] || fail "options    UNSAFE: $what is on. Turn it off: sudo tailscale --socket=$SOCK $cmd"
+  done <<<"$on"$'\n'"$served"
+else
+  fail "options    CANNOT READ the node's options"
+fi
+
+age=""
+if ip -n "$NS" link show wg0 >/dev/null 2>&1; then
+  ep=$(nsx wg show wg0 endpoints | awk '{print $2}')
+  hs=$(nsx wg show wg0 latest-handshakes | awk '{print $2}')
+  if [ "${hs:-0}" -gt 0 ] 2>/dev/null; then age=$(($(date +%s) - hs)); fi
+  xfer=$(nsx wg show wg0 transfer | awk '{printf "rx %d B, tx %d B", $2, $3}')
+  seen=none
+  [ -z "$age" ] || seen="${age}s ago"
+  echo "wg0        up  endpoint ${ep:--}  handshake $seen  $xfer"
+else
+  echo "wg0        absent"
+fi
+if [ -z "$age" ] || [ "$age" -ge 180 ]; then fail "tunnel     NO HANDSHAKE in the last 180 s"; fi
+
+# line REGEX COMMAND...: is one whole line of COMMAND's output this? Blanks at
+# either end aside, so that an altered or narrowed rule does not pass.
+line() {
+  local pat=$1 out
+  shift
+  out=$("$@" 2>/dev/null) || return 1
+  sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' <<<"$out" | grep -qE -- "^($pat)\$"
+}
+# rule FAMILY PRIORITY SELECTOR TABLE
+rule() {
+  line "$2:[[:space:]]+from $3 lookup $4" ip -n "$NS" "$1" rule show
+}
+re() { printf '%s' "${1//./\\.}"; }
+
+wg_ok=0
+if [ -f "$WGCONF" ] && wg_check "$WGCONF"; then wg_ok=1; fi
+
+families=(-4)
+if [ -e "$PROC_SYS/net/ipv6" ]; then families+=(-6); fi
+missing=()
+for f in "${families[@]}"; do
+  v=IPv${f#-}
+  rule "$f" 5000 'all iif tailscale0( \[detached\])?' 100 || missing+=("rule 5000 ($v)")
+  line 'unreachable default( dev lo)? metric 4096( pref medium)?' ip -n "$NS" "$f" route show table 100 ||
+    missing+=("table 100's unreachable ($v)")
+  rule "$f" 5300 'all iif wg0( \[detached\])?' 101 || missing+=("rule 5300 ($v)")
+  # that blackhole and nothing else
+  table=$(ip -n "$NS" "$f" route show table 101 2>/dev/null) || table=""
+  [[ $table =~ ^blackhole\ default(\ dev\ lo)?(\ metric\ [0-9]+)?(\ pref\ medium)?[[:space:]]*$ ]] ||
+    missing+=("table 101's blackhole ($v)")
+done
+if ((wg_ok)); then
+  for d in "${WG_DNS[@]}"; do
+    f=-4
+    [[ $d != *:* ]] || f=-6
+    rule "$f" 5001 "all to $(re "$d")" 100 || missing+=("rule 5001 to $d")
+  done
+  for a in "${WG_ADDRS[@]}"; do
+    a=${a%/*} f=-4
+    if [[ $a == *:* ]]; then
+      ((WG_V6)) || continue
+      f=-6
+    fi
+    rule "$f" 5301 "$(re "$a")" 100 || missing+=("rule 5301 from $a")
+  done
+fi
+if ((${#missing[@]})); then
+  for m in "${missing[@]}"; do fail "cut-off    ROUTING MISSING: $m (restart vpnexit-net, then vpnexit-wg)"; done
+else
+  echo "cut-off    routing in place"
+fi
+
+missing=()
+forward=(ip netns exec "$NS" nft list chain inet vpnexitns forward)
+line 'type filter hook forward priority filter; policy drop;' "${forward[@]}" || missing+=("the forward chain's drop policy")
+line 'iifname "tailscale0" oifname != "wg0" drop comment "kill switch"' "${forward[@]}" || missing+=("the tailscale0 drop")
+line 'iifname "wg0" oifname != "tailscale0" drop' "${forward[@]}" || missing+=("the wg0 drop")
+out=(ip netns exec "$NS" nft list chain inet vpnexitns output)
+line 'oifname "vpnexit-ns" meta l4proto \{ tcp, udp \} th dport 53 drop comment "client DNS never uses the host line"' "${out[@]}" ||
+  missing+=("the port 53 drop")
+# the drop must be there and be the last rule
+last=$("${out[@]}" 2>/dev/null | sed -E 's/^[[:space:]]+//; /^\}?$/d' | tail -n 1) || last=""
+[[ $last =~ ^oifname\ \"vpnexit-ns\"\ counter\ packets\ [0-9]+\ bytes\ [0-9]+\ drop\ comment\ \"nothing\ else\ by\ the\ host\ link\"$ ]] ||
+  missing+=("the output chain's final drop")
+if ((${#missing[@]})); then
+  for m in "${missing[@]}"; do fail "cut-off    FIREWALL MISSING: $m (restart vpnexit-net)"; done
+else
+  echo "cut-off    firewall in place"
+fi
+
+# What tailscaled itself reads, against what the VPN's file says.
+dns_ok=0
+if ((wg_ok)); then
+  pid=$(systemctl show -p MainPID --value vpnexit-tailscaled.service)
+  want=$(for d in "${WG_DNS[@]}"; do echo "nameserver $d"; done)
+  if [ "${pid:-0}" -gt 0 ] && got=$(cat "$PROC/$pid/root/etc/resolv.conf" 2>/dev/null) && [ "$got" = "$want" ]; then
+    dns_ok=1
+  fi
+  for d in "${WG_DNS[@]}"; do
+    f=-4
+    [[ $d != *:* ]] || f=-6
+    has "^unreachable $(re "$d")([ /]|\$)" ip -n "$NS" "$f" route show type unreachable proto "$ROUTE_PROTO" || dns_ok=0
+    rule "$f" 5001 "all to $(re "$d")" 100 || dns_ok=0
+  done
+fi
+if ((dns_ok)); then echo "client DNS held to the VPN"; else fail "client DNS WRONG: restart vpnexit-wg"; fi
+
+if ((public)); then
+  seen=""
+  # Inside tailscaled's own view (its root and namespace), so the name is looked
+  # up at the VPN's resolver; `ip netns exec` would use the host's resolv.conf.
+  # Bound to wg0, so an answer can only have come through the VPN.
+  pid=$(systemctl show -p MainPID --value vpnexit-tailscaled.service)
+  if [ -n "$age" ] && [ "${pid:-0}" -gt 0 ]; then
+    seen=$(nsenter -t "$pid" --mount --net --root --wd=/ /usr/bin/curl -4 -s --interface wg0 -m 6 https://api.ipify.org 2>/dev/null) || seen=""
+  fi
+  # a third party's words reach a root terminal: an address or nothing
+  ip4_int "$seen" >/dev/null 2>&1 || seen=""
+  echo "public     IPv4 via wg0: ${seen:-none}"
+fi
+
+if ((bad)); then
+  echo "VPN EXIT DOWN"
+  exit 1
+fi
+echo "VPN EXIT OK"
